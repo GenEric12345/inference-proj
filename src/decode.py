@@ -4,7 +4,6 @@ import math
 import os
 import random
 
-import matplotlib.pyplot as plt
 
 _DATA_DIR = os.path.join(os.path.dirname(__file__), '..', 'data')
 
@@ -24,6 +23,7 @@ def _sliding_acceptance_rate(accepted_flags: list[int], T: int) -> list[float]:
 
 def plot_diagnostics(log_likelihoods: list[float], accepted_flags: list[int],
                      accuracies: list[float | None]) -> None:
+    import matplotlib.pyplot as plt
     iters = range(1, len(log_likelihoods) + 1)
     acceptance_rate = _sliding_acceptance_rate(accepted_flags, _WINDOW_T)
 
@@ -93,9 +93,9 @@ def _compute_ll_safe(decoded_idx: list[int], letter_probabilities: list[float], 
     if len(decoded_idx) == 0:
         return 0.0
     return compute_log_likelihood(decoded_idx, letter_probabilities, letter_transition_matrix)
-
 def decode1(ciphertext: str, plaintext: str | None = None,
            make_plots: bool = False) -> str:
+    import numpy as np
 
     with open(os.path.join(_DATA_DIR, 'alphabet.csv'), newline='') as f:
         alphabet = next(csv.reader(f))
@@ -106,57 +106,121 @@ def decode1(ciphertext: str, plaintext: str | None = None,
     with open(os.path.join(_DATA_DIR, 'letter_transition_matrix.csv'), newline='') as f:
         letter_transition_matrix = [[float(x) for x in row] for row in csv.reader(f)]
 
+    if not ciphertext:
+        return ""
+
     cipher_idx = turn_into_idx(ciphertext, alphabet)
     n = len(cipher_idx)
     words = len(alphabet)
 
     true_idx = turn_into_idx(plaintext, alphabet) if plaintext is not None else None
 
-    def ll(decoded_idx):
-        return _compute_ll_safe(decoded_idx, letter_probabilities, letter_transition_matrix)
+    # Bigram counts: bc[next_cipher][prev_cipher]
+    bc = np.zeros((words, words), dtype=np.float64)
+    symbol_counts = np.zeros(words, dtype=np.int64)
 
-    def accept(new_ll, cur_ll):
-        log_a = new_ll - cur_ll
-        return log_a >= 0 or math.log(random.random()) < log_a
+    for x in cipher_idx:
+        symbol_counts[x] += 1
 
-    permutation = list(range(words))
-    current_decoded = apply_permutation_to_indices(cipher_idx, permutation)
-    current_ll = ll(current_decoded)
+    for k in range(1, n):
+        bc[cipher_idx[k], cipher_idx[k - 1]] += 1.0
+
+    M_arr = np.array(letter_transition_matrix, dtype=np.float64)
+    log_M = np.log(np.maximum(M_arr, 1e-300))
+
+    P_arr = np.array(letter_probabilities, dtype=np.float64)
+    log_P = np.log(np.maximum(P_arr, 1e-300))
+
+    first_char = cipher_idx[0]
+
+    def ll_perm(perm):
+        # perm[cipher_symbol] = plaintext_symbol
+        M_perm = log_M[np.ix_(perm, perm)]
+        return float(log_P[perm[first_char]] + np.sum(bc * M_perm))
+
+    def frequency_initial_perm():
+        cipher_order = sorted(range(words), key=lambda i: (-symbol_counts[i], i))
+        plain_order = sorted(range(words), key=lambda i: (-letter_probabilities[i], i))
+
+        perm = np.zeros(words, dtype=np.int64)
+        for c, p in zip(cipher_order, plain_order):
+            perm[c] = p
+        return perm
+
+    def accept(delta, temperature):
+        if delta >= 0:
+            return True
+        return math.log(random.random()) < delta / temperature
+
+    num_restarts = 6
+    iters_per_restart = 50000
+
+    best_ll_global = -math.inf
+    best_perm_global = frequency_initial_perm()
 
     log_likelihoods: list[float] = []
     accepted_flags: list[int] = []
     accuracies: list[float | None] = []
-    best_ll = current_ll
-    best_perm = permutation
-    for _ in range(10000):
-        i, j = random.sample(range(words), 2)
-        new_perm = permutation.copy()
-        new_perm[i], new_perm[j] = new_perm[j], new_perm[i]
-        proposed_decoded = apply_permutation_to_indices(cipher_idx, new_perm)
-        proposed_ll = ll(proposed_decoded)
 
-        was_accepted = accept(proposed_ll, current_ll)
-        if was_accepted:
-            permutation = new_perm
-            current_decoded = proposed_decoded
-            current_ll = proposed_ll
-            if(best_ll < proposed_ll):
-                best_perm = permutation
-                best_ll = proposed_ll
+    base_perm = frequency_initial_perm()
 
-        if make_plots:
-            log_likelihoods.append(current_ll)
-            accepted_flags.append(1 if was_accepted else 0)
-            if true_idx is not None:
-                correct = sum(a == b for a, b in zip(current_decoded, true_idx))
-                accuracies.append(correct / n)
+    for restart in range(num_restarts):
+        rng = random.Random(17 + 101 * restart)
+
+        permutation = base_perm.copy()
+
+        # Small random perturbation so restarts explore different areas.
+        for _ in range(restart + 2):
+            i, j = rng.sample(range(words), 2)
+            permutation[i], permutation[j] = permutation[j], permutation[i]
+
+        current_ll = ll_perm(permutation)
+        best_ll = current_ll
+        best_perm = permutation.copy()
+
+        for step in range(iters_per_restart):
+            i, j = rng.sample(range(words), 2)
+
+            new_perm = permutation.copy()
+            new_perm[i], new_perm[j] = new_perm[j], new_perm[i]
+
+            proposed_ll = ll_perm(new_perm)
+            delta = proposed_ll - current_ll
+
+            # Anneal: more random early, stricter later.
+            if step < iters_per_restart // 3:
+                temperature = 3.0 - 2.0 * step / max(1, iters_per_restart // 3)
             else:
-                accuracies.append(None)
+                temperature = 1.0
+
+            was_accepted = accept(delta, temperature)
+
+            if was_accepted:
+                permutation = new_perm
+                current_ll = proposed_ll
+
+                if current_ll > best_ll:
+                    best_ll = current_ll
+                    best_perm = permutation.copy()
+
+            if make_plots and restart == 0:
+                log_likelihoods.append(current_ll)
+                accepted_flags.append(1 if was_accepted else 0)
+                if true_idx is not None:
+                    decoded = [int(permutation[c]) for c in cipher_idx]
+                    correct = sum(a == b for a, b in zip(decoded, true_idx))
+                    accuracies.append(correct / n)
+                else:
+                    accuracies.append(None)
+
+        if best_ll > best_ll_global:
+            best_ll_global = best_ll
+            best_perm_global = best_perm.copy()
 
     if make_plots:
         plot_diagnostics(log_likelihoods, accepted_flags, accuracies)
 
-    plaintext_idx = apply_permutation_to_indices(cipher_idx, best_perm)
+    plaintext_idx = [int(best_perm_global[c]) for c in cipher_idx]
     return ''.join(alphabet[i] for i in plaintext_idx)
 
 
@@ -174,53 +238,37 @@ def decode(ciphertext: str, breakpoint: bool, plaintext: str | None = None,
         with open(os.path.join(_DATA_DIR, 'letter_transition_matrix.csv'), newline='') as f:
             letter_transition_matrix = [[float(x) for x in row] for row in csv.reader(f)]
 
-        cipher_idx = turn_into_idx(ciphertext, alphabet)
-        n = len(cipher_idx)
-        words = len(alphabet)
-
-        true_idx = turn_into_idx(plaintext, alphabet) if plaintext is not None else None
+        breakp = find_breakpoint_fast(ciphertext, alphabet)
+        return decode1(ciphertext[:breakp]) + decode1(ciphertext[breakp:])
 
 
-        cipherText1=''
-        cipherText2=''
-        bestKL = -INFINITY
-        breakp = 0
-        decoded = ''
-        print('one')
-        for j in range(1,len(cipher_idx)-1):
+def find_breakpoint_fast(ciphertext, alphabet, window=200, step=10):
+    char_to_idx = {c: i for i, c in enumerate(alphabet)}
+    idx = [char_to_idx[c] for c in ciphertext]
+    words = len(alphabet)
 
-            cipherText1 = decode1(''.join(alphabet[i] for i in cipher_idx[:j]), None, False)
-            cipherText2 = decode1(''.join(alphabet[i] for i in cipher_idx[j:]), None, False)
+    best_score = -1
+    best_j = len(idx) // 2
 
-            cipher_idx1 = turn_into_idx(cipherText1, alphabet)
-            cipher_idx2 = turn_into_idx(cipherText2, alphabet)
+    for j in range(window, len(idx) - window, step):
+        left = idx[j-window:j]
+        right = idx[j:j+window]
 
-            distr1 = [0]*words
-            distr2 = [0]*words
+        c1 = [0] * words
+        c2 = [0] * words
 
-            for letter in cipher_idx1:
-                distr1[letter] = distr1[letter] +1
-            for letter in cipher_idx2:
-                distr2[letter] = distr2[letter] +1
+        for x in left:
+            c1[x] += 1
+        for x in right:
+            c2[x] += 1
 
-            total1 = sum(distr1)
-            probs1 = [a/total1 for a in distr1]
-            total2 = sum(distr2)
-            probs2 = [a/total2 for a in distr2]
+        p1 = [x / window for x in c1]
+        p2 = [x / window for x in c2]
 
-            KL1 = 0
-            KL2 = 0
-            for i in range(len(probs1)):
-                if probs1[i] > 0 and letter_probabilities[i] > 0:
-                    KL1 = KL1 + probs1[i] * (math.log(probs1[i]) - math.log(letter_probabilities[i]))
+        score = sum(abs(a - b) for a, b in zip(p1, p2))
 
-            for i in range(len(probs2)):
-                if probs2[i] > 0 and letter_probabilities[i] > 0:
-                    KL2 = KL2 + probs2[i] * (math.log(probs2[i]) - math.log(letter_probabilities[i]))
+        if score > best_score:
+            best_score = score
+            best_j = j
 
-            avg_KL = (KL1+KL2)/2
-            if avg_KL>bestKL:
-                bestKL = avg_KL
-                breakp = j
-                decoded = cipherText1 + cipherText2
-        return decoded
+    return best_j
