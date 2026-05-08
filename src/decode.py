@@ -1,4 +1,5 @@
 import csv
+from json.encoder import INFINITY
 import math
 import os
 import random
@@ -93,7 +94,7 @@ def _compute_ll_safe(decoded_idx: list[int], letter_probabilities: list[float], 
         return 0.0
     return compute_log_likelihood(decoded_idx, letter_probabilities, letter_transition_matrix)
 
-def decode(ciphertext: str, has_breakpoint: bool, plaintext: str | None = None,
+def decode1(ciphertext: str, plaintext: str | None = None,
            make_plots: bool = False) -> str:
 
     with open(os.path.join(_DATA_DIR, 'alphabet.csv'), newline='') as f:
@@ -127,7 +128,7 @@ def decode(ciphertext: str, has_breakpoint: bool, plaintext: str | None = None,
     accuracies: list[float | None] = []
     best_ll = current_ll
     best_perm = permutation
-    for _ in range(100000):
+    for _ in range(10000):
         i, j = random.sample(range(words), 2)
         new_perm = permutation.copy()
         new_perm[i], new_perm[j] = new_perm[j], new_perm[i]
@@ -157,3 +158,69 @@ def decode(ciphertext: str, has_breakpoint: bool, plaintext: str | None = None,
 
     plaintext_idx = apply_permutation_to_indices(cipher_idx, best_perm)
     return ''.join(alphabet[i] for i in plaintext_idx)
+
+
+def decode(ciphertext: str, breakpoint: bool, plaintext: str | None = None,
+           make_plots: bool = False) -> str:
+    if(not breakpoint):
+        return decode1(ciphertext, plaintext, make_plots)
+    else:
+        with open(os.path.join(_DATA_DIR, 'alphabet.csv'), newline='') as f:
+            alphabet = next(csv.reader(f))
+
+        with open(os.path.join(_DATA_DIR, 'letter_probabilities.csv'), newline='') as f:
+            letter_probabilities = [float(x) for x in next(csv.reader(f))]
+
+        with open(os.path.join(_DATA_DIR, 'letter_transition_matrix.csv'), newline='') as f:
+            letter_transition_matrix = [[float(x) for x in row] for row in csv.reader(f)]
+
+        cipher_idx = turn_into_idx(ciphertext, alphabet)
+        n = len(cipher_idx)
+        words = len(alphabet)
+
+        true_idx = turn_into_idx(plaintext, alphabet) if plaintext is not None else None
+
+
+        cipherText1=''
+        cipherText2=''
+        bestKL = -INFINITY
+        breakp = 0
+        decoded = ''
+        print('one')
+        for j in range(1,len(cipher_idx)-1):
+
+            cipherText1 = decode1(''.join(alphabet[i] for i in cipher_idx[:j]), None, False)
+            cipherText2 = decode1(''.join(alphabet[i] for i in cipher_idx[j:]), None, False)
+
+            cipher_idx1 = turn_into_idx(cipherText1, alphabet)
+            cipher_idx2 = turn_into_idx(cipherText2, alphabet)
+
+            distr1 = [0]*words
+            distr2 = [0]*words
+
+            for letter in cipher_idx1:
+                distr1[letter] = distr1[letter] +1
+            for letter in cipher_idx2:
+                distr2[letter] = distr2[letter] +1
+
+            total1 = sum(distr1)
+            probs1 = [a/total1 for a in distr1]
+            total2 = sum(distr2)
+            probs2 = [a/total2 for a in distr2]
+
+            KL1 = 0
+            KL2 = 0
+            for i in range(len(probs1)):
+                if probs1[i] > 0 and letter_probabilities[i] > 0:
+                    KL1 = KL1 + probs1[i] * (math.log(probs1[i]) - math.log(letter_probabilities[i]))
+
+            for i in range(len(probs2)):
+                if probs2[i] > 0 and letter_probabilities[i] > 0:
+                    KL2 = KL2 + probs2[i] * (math.log(probs2[i]) - math.log(letter_probabilities[i]))
+
+            avg_KL = (KL1+KL2)/2
+            if avg_KL>bestKL:
+                bestKL = avg_KL
+                breakp = j
+                decoded = cipherText1 + cipherText2
+        return decoded
